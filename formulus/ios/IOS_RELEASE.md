@@ -10,49 +10,36 @@ Formulus iOS (`org.opendataensemble.Formulus`, team `57WY3GA5K7`) is built and u
 | Actions → **Formulus iOS** → Run workflow, lane `check` | Verifies the API key and shows the latest App Store Connect build number (Ubuntu, ~2 min, API key secrets only) |
 | Actions → **Formulus iOS** → Run workflow, lane `testflight` | Signed build → TestFlight (internal testing) |
 
-Local Xcode keeps **automatic** signing. CI switches the app target to manual signing only for the duration of the build.
+Signing uses **Xcode cloud signing**: CI archives without signing, then `xcodebuild -exportArchive -allowProvisioningUpdates` authenticates with the App Store Connect API key and Apple signs the IPA with the team's **cloud-managed Apple Distribution certificate**, the same one Xcode's *Distribute App* uses. No certificates, private keys or provisioning profiles are stored in GitHub, and nothing needs yearly renewal. The project file is not modified; local Xcode keeps automatic signing.
 
 ## One-time setup
 
-You need an **Admin** (or the Account Holder) in App Store Connect / Apple Developer, and a **repository admin** on `OpenDataEnsemble/ode`.
+You need an **Admin** (or the Account Holder) in App Store Connect, and a **repository admin** on `OpenDataEnsemble/ode`.
 
 ### 1. App Store Connect API key
 
 App Store Connect → **Users and Access** → **Integrations** → **App Store Connect API** → **Team Keys** → **+**
 
-- Name: `Formulus CI`; Access: **App Manager** (enough for TestFlight uploads and review submission)
+- Name: `Formulus CI`; Access: **Admin**. Cloud-managed signing requires it; App Manager can upload but cannot sign.
 - Download the `.p8` file. **It can only be downloaded once.**
 - Note the **Key ID** (shown in the list) and the **Issuer ID** (shown above the list).
 
-### 2. Apple Distribution certificate (`.p12`)
+Because an Admin key can also manage certificates, profiles and app settings, keep it **only** in the GitHub environment below and in the team's password manager.
 
-Xcode's own uploads use a cloud-managed certificate that cannot be exported, so CI gets its own. Creating it does not revoke existing certificates; the team can hold a small number of distribution certificates, so check **Certificates** first.
-
-1. Keychain Access → **Certificate Assistant** → **Request a Certificate From a Certificate Authority…** → email + name `Formulus CI`, **Saved to disk**.
-2. [developer.apple.com/account/resources/certificates](https://developer.apple.com/account/resources/certificates/list) → **+** → **Apple Distribution** → upload the `.certSigningRequest` → download the `.cer`.
-3. Double-click the `.cer` to add it to the login keychain. In **My Certificates**, right-click **Apple Distribution: …** (it must show the private key underneath) → **Export…** → `.p12` with a strong password.
-
-### 3. App Store provisioning profile
-
-[Profiles](https://developer.apple.com/account/resources/profiles/list) → **+** → Distribution → **App Store Connect** → App ID `org.opendataensemble.Formulus` → select the certificate from step 2 → name `Formulus App Store CI` → download the `.mobileprovision`.
-
-### 4. GitHub environment and secrets
+### 2. GitHub environment and secrets
 
 Repository **Settings** → **Environments** → **New environment** `testflight`:
 
 - **Deployment branches and tags** → *Selected branches and tags*: `dev`, `main`, and tag pattern `v*`.
-- **Environment secrets**:
+- **Environment secrets** (not repository secrets, so other branches and workflows cannot read them):
 
 | Secret | Value |
 |--------|-------|
 | `FORMULUS_IOS_ASC_KEY_ID` | Key ID from step 1 |
 | `FORMULUS_IOS_ASC_ISSUER_ID` | Issuer ID from step 1 |
 | `FORMULUS_IOS_ASC_KEY_P8` | Full text of the `.p8` file, including the `BEGIN`/`END` lines |
-| `FORMULUS_IOS_DIST_CERT_P12_B64` | `base64 -i formulus-ci.p12 \| pbcopy` |
-| `FORMULUS_IOS_DIST_CERT_PASSWORD` | The `.p12` export password |
-| `FORMULUS_IOS_PROFILE_B64` | `base64 -i Formulus_App_Store_CI.mobileprovision \| pbcopy` |
 
-Delete the local `.p8`/`.p12` copies once they are stored (or keep them only in the team's password manager).
+Then run the workflow with lane **check** to confirm the key works.
 
 ## Uploading to TestFlight
 
@@ -68,24 +55,21 @@ Xcode's **Distribute App** dialog has a *Manage Version and Build Number* option
 
 ## Local dry run
 
-From `formulus/ios`, with the files from the setup steps:
+From `formulus/ios`:
 
 ```bash
 export FORMULUS_IOS_ASC_KEY_ID=… FORMULUS_IOS_ASC_ISSUER_ID=…
 export FORMULUS_IOS_ASC_KEY_P8_PATH=~/secure/AuthKey_XXXX.p8
-export FORMULUS_IOS_DIST_CERT_P12_PATH=~/secure/formulus-ci.p12
-export FORMULUS_IOS_DIST_CERT_PASSWORD=…
-export FORMULUS_IOS_PROFILE_PATH=~/secure/Formulus_App_Store_CI.mobileprovision
 
 bundle exec fastlane ios check_build_number   # read-only App Store Connect call
-bundle exec fastlane ios build_signed         # signed IPA in ios/build/fastlane, no upload
+bundle exec fastlane ios build_signed         # cloud-signed IPA in ios/build/fastlane, no upload
 ```
 
-The lanes use a temporary `formulus-signing` keychain that is deleted afterwards, and restore `project.pbxproj`.
+`build_signed` checks that the IPA is signed by an *Apple Distribution* certificate. Archive and export logs are in `ios/build/fastlane/logs/`.
 
-## Rotation
+## Key rotation
 
-The distribution certificate and the profile expire after **one year**. The lanes fail early with the expiry date. To rotate, repeat steps 2–4 and replace the three signing secrets. The API key does not expire, but revoke and replace it if it leaks.
+The API key does not expire. Revoke and replace it (step 1, then update the three secrets) if it leaks or when the person who created it leaves the team. Cloud-managed certificates are renewed by Apple.
 
 ## Manual fallback
 

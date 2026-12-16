@@ -5,23 +5,23 @@
 #   bundle exec fastlane ios build_signed        # signed IPA, no upload
 #   bundle exec fastlane ios beta                # signed IPA -> TestFlight
 #
-# Inputs (environment). Each file-like secret can be given as base64/text (CI)
-# or as a path to a local file (*_PATH, for local dry runs):
+# Signing uses Xcode cloud signing: the archive is built unsigned, then
+# `xcodebuild -exportArchive -allowProvisioningUpdates` authenticates with the
+# App Store Connect API key and Apple signs the IPA with the team's
+# cloud-managed Apple Distribution certificate (the same one Xcode's
+# "Distribute App" uses). No certificates or profiles are stored anywhere.
+# The API key needs the Admin role for cloud-managed certificates.
+#
+# Inputs (environment):
 #   FORMULUS_IOS_ASC_KEY_ID           App Store Connect API key ID
 #   FORMULUS_IOS_ASC_ISSUER_ID        App Store Connect API issuer ID
-#   FORMULUS_IOS_ASC_KEY_P8           .p8 key text          | FORMULUS_IOS_ASC_KEY_P8_PATH
-#   FORMULUS_IOS_DIST_CERT_P12_B64    base64 .p12           | FORMULUS_IOS_DIST_CERT_P12_PATH
-#   FORMULUS_IOS_DIST_CERT_PASSWORD   .p12 export password
-#   FORMULUS_IOS_PROFILE_B64          base64 .mobileprovision | FORMULUS_IOS_PROFILE_PATH
+#   FORMULUS_IOS_ASC_KEY_P8           .p8 key text, or FORMULUS_IOS_ASC_KEY_P8_PATH (file)
 #   FORMULUS_IOS_CHANGELOG            optional TestFlight "What to Test" text
 #   FORMULUS_IOS_OUTPUT_DIR           optional output dir (default ios/build/fastlane)
-#
-# Signing is switched to manual for the app target only while building; the
-# project file is restored afterwards, so local Xcode keeps automatic signing.
 
-require 'base64'
 require 'fileutils'
-require 'securerandom'
+require 'plist'
+require 'shellwords'
 require 'tmpdir'
 
 skip_docs
@@ -29,14 +29,10 @@ default_platform(:ios)
 
 IOS_DIR = File.expand_path('..', __dir__)
 WORKSPACE = File.join(IOS_DIR, 'Formulus.xcworkspace')
-XCODEPROJ = File.join(IOS_DIR, 'Formulus.xcodeproj')
-PBXPROJ = File.join(XCODEPROJ, 'project.pbxproj')
+PBXPROJ = File.join(IOS_DIR, 'Formulus.xcodeproj', 'project.pbxproj')
 SCHEME = 'Formulus'
-APP_TARGET = 'Formulus'
 BUNDLE_ID = CredentialsManager::AppfileConfig.try_fetch_value(:app_identifier)
 TEAM_ID = CredentialsManager::AppfileConfig.try_fetch_value(:team_id)
-KEYCHAIN = 'formulus-signing'
-SIGNING_IDENTITY = 'Apple Distribution'
 
 def env_value(name)
   value = ENV[name]
@@ -51,29 +47,37 @@ def output_dir
   File.expand_path(env_value('FORMULUS_IOS_OUTPUT_DIR') || File.join(IOS_DIR, 'build', 'fastlane'))
 end
 
-def secrets_dir
-  @secrets_dir ||= Dir.mktmpdir('formulus-ios-secrets')
+def asc_credentials?
+  %w[FORMULUS_IOS_ASC_KEY_ID FORMULUS_IOS_ASC_ISSUER_ID].all? { |name| env_value(name) } &&
+    (env_value('FORMULUS_IOS_ASC_KEY_P8') || env_value('FORMULUS_IOS_ASC_KEY_P8_PATH'))
 end
 
-# Returns a local path for a file secret given either as <base64_env> or <path_env>.
-def secret_file(base64_env:, path_env:, filename:)
-  path = env_value(path_env)
+def require_asc_credentials!
+  return if asc_credentials?
+
+  UI.user_error!('Set FORMULUS_IOS_ASC_KEY_ID, FORMULUS_IOS_ASC_ISSUER_ID and FORMULUS_IOS_ASC_KEY_P8 (or _PATH)')
+end
+
+# Path to the .p8 file for xcodebuild; written to a private temp dir when the
+# key is given as text (CI). Caller removes the dir via cleanup_key_file.
+def asc_key_file
+  path = env_value('FORMULUS_IOS_ASC_KEY_P8_PATH')
   if path
     path = File.expand_path(path)
-    UI.user_error!("#{path_env} points to a missing file: #{path}") unless File.file?(path)
+    UI.user_error!("FORMULUS_IOS_ASC_KEY_P8_PATH points to a missing file: #{path}") unless File.file?(path)
     return path
   end
 
-  data = env_value(base64_env) || UI.user_error!("Set #{base64_env} (base64) or #{path_env} (file path)")
-  file = File.join(secrets_dir, filename)
-  File.binwrite(file, Base64.decode64(data))
+  @key_dir ||= Dir.mktmpdir('formulus-asc-key')
+  file = File.join(@key_dir, "AuthKey_#{require_env('FORMULUS_IOS_ASC_KEY_ID')}.p8")
+  File.write(file, require_env('FORMULUS_IOS_ASC_KEY_P8'))
   File.chmod(0o600, file)
   file
 end
 
-def asc_credentials?
-  %w[FORMULUS_IOS_ASC_KEY_ID FORMULUS_IOS_ASC_ISSUER_ID].all? { |name| env_value(name) } &&
-    (env_value('FORMULUS_IOS_ASC_KEY_P8') || env_value('FORMULUS_IOS_ASC_KEY_P8_PATH'))
+def cleanup_key_file
+  FileUtils.rm_rf(@key_dir) if @key_dir
+  @key_dir = nil
 end
 
 # Single source of truth for version/build: the Xcode project (kept in sync with
@@ -95,15 +99,26 @@ def write_github_outputs(values)
   File.open(path, 'a') { |file| values.each { |key, value| file.puts("#{key}=#{value}") } }
 end
 
-def cleanup_signing
-  keychain_path = File.expand_path("~/Library/Keychains/#{KEYCHAIN}-db")
-  delete_keychain(name: KEYCHAIN) if File.exist?(keychain_path)
-  FileUtils.rm_rf(@secrets_dir) if @secrets_dir
-  @secrets_dir = nil
+# Runs xcodebuild with output in a log file (kept as a CI artifact); prints the
+# tail of the log on failure. Pipes through xcbeautify when it is installed.
+def run_xcodebuild(args, log_name)
+  log_dir = File.join(output_dir, 'logs')
+  FileUtils.mkdir_p(log_dir)
+  log = File.join(log_dir, "#{log_name}.log")
+  command = ['xcodebuild', *args].shelljoin
+  output = if system('command -v xcbeautify >/dev/null 2>&1')
+             "2>&1 | tee #{log.shellescape} | xcbeautify --quiet"
+           else
+             "> #{log.shellescape} 2>&1"
+           end
+  UI.message("xcodebuild #{log_name} (log: #{log})")
+  sh("set -o pipefail; #{command} #{output} || " \
+     "{ status=$?; echo '--- last 150 lines of #{log_name}.log ---'; tail -n 150 #{log.shellescape}; exit $status; }",
+     log: false)
 end
 
 platform :ios do
-  desc 'Load the App Store Connect API key (used by other lanes)'
+  desc 'Load the App Store Connect API key into fastlane (used by other lanes)'
   private_lane :asc_api_key do
     key_path = env_value('FORMULUS_IOS_ASC_KEY_P8_PATH')
     key_content = key_path ? File.read(File.expand_path(key_path)) : require_env('FORMULUS_IOS_ASC_KEY_P8')
@@ -137,107 +152,80 @@ platform :ios do
     build
   end
 
-  desc 'Temporary keychain + distribution certificate + App Store profile; returns the profile name'
-  private_lane :prepare_signing do
-    # Resolve and validate every input before touching the keychain.
-    p12_path = secret_file(
-      base64_env: 'FORMULUS_IOS_DIST_CERT_P12_B64',
-      path_env: 'FORMULUS_IOS_DIST_CERT_P12_PATH',
-      filename: 'distribution.p12'
-    )
-    profile_path = secret_file(
-      base64_env: 'FORMULUS_IOS_PROFILE_B64',
-      path_env: 'FORMULUS_IOS_PROFILE_PATH',
-      filename: 'appstore.mobileprovision'
-    )
-    profile = FastlaneCore::ProvisioningProfile.parse(profile_path)
-    app_id = profile.dig('Entitlements', 'application-identifier')
-    UI.user_error!("Profile is for #{app_id}, expected #{TEAM_ID}.#{BUNDLE_ID}") unless app_id == "#{TEAM_ID}.#{BUNDLE_ID}"
-    if profile['ProvisionedDevices'] || profile['ProvisionsAllDevices'] || profile.dig('Entitlements', 'get-task-allow')
-      UI.user_error!("Profile '#{profile['Name']}' is not an App Store distribution profile")
-    end
-    if profile['ExpirationDate'].to_time < Time.now
-      UI.user_error!("Profile '#{profile['Name']}' expired on #{profile['ExpirationDate']}")
-    end
-
-    keychain_password = SecureRandom.hex(24)
-    create_keychain(
-      name: KEYCHAIN,
-      password: keychain_password,
-      default_keychain: is_ci,
-      unlock: true,
-      timeout: 3600,
-      lock_when_sleeps: false,
-      add_to_search_list: true
-    )
-    import_certificate(
-      certificate_path: p12_path,
-      certificate_password: ENV.fetch('FORMULUS_IOS_DIST_CERT_PASSWORD', ''),
-      keychain_name: KEYCHAIN,
-      keychain_password: keychain_password
-    )
-
-    install_provisioning_profile(path: profile_path)
-    UI.success("Using profile '#{profile['Name']}' (expires #{profile['ExpirationDate']})")
-    profile['Name']
-  end
-
-  desc 'Build a signed App Store IPA (no upload). Checks the build number first when API credentials are set.'
+  desc 'Build an App Store IPA signed via Xcode cloud signing (no upload)'
   lane :build_signed do
+    require_asc_credentials!
     version, build = project_version_and_build
-    if asc_credentials?
-      check_build_number
-    else
-      UI.important('App Store Connect API key not set; skipping the build-number check')
-    end
+    check_build_number
 
-    original_pbxproj = File.read(PBXPROJ)
+    name = "Formulus-#{version}-#{build}"
+    archive = File.join(output_dir, "#{name}.xcarchive")
+    export_dir = File.join(output_dir, 'export')
+    FileUtils.rm_rf([archive, export_dir])
+    FileUtils.mkdir_p(output_dir)
+
+    # 1. Unsigned archive. Signing here would make Xcode create a new Apple
+    #    Development certificate on every fresh CI machine.
+    run_xcodebuild(
+      ['archive',
+       '-workspace', WORKSPACE,
+       '-scheme', SCHEME,
+       '-configuration', 'Release',
+       '-destination', 'generic/platform=iOS',
+       '-archivePath', archive,
+       'CODE_SIGNING_ALLOWED=NO'],
+      'archive'
+    )
+
+    # 2. Export + sign with the cloud-managed distribution certificate.
+    export_options = File.join(output_dir, 'ExportOptions.plist')
+    File.write(export_options, Plist::Emit.dump(
+      'method' => 'app-store-connect',
+      'destination' => 'export',
+      'signingStyle' => 'automatic',
+      'teamID' => TEAM_ID,
+      'manageAppVersionAndBuildNumber' => false,
+      'uploadSymbols' => true
+    ))
     begin
-      profile_name = prepare_signing
-      update_code_signing_settings(
-        path: XCODEPROJ,
-        use_automatic_signing: false,
-        targets: [APP_TARGET],
-        build_configurations: ['Release'],
-        team_id: TEAM_ID,
-        code_sign_identity: SIGNING_IDENTITY,
-        profile_name: profile_name
-      )
-
-      FileUtils.mkdir_p(output_dir)
-      build_app(
-        workspace: WORKSPACE,
-        scheme: SCHEME,
-        configuration: 'Release',
-        output_directory: output_dir,
-        output_name: "Formulus-#{version}-#{build}",
-        buildlog_path: File.join(output_dir, 'logs'),
-        export_method: 'app-store',
-        export_options: {
-          signingStyle: 'manual',
-          teamID: TEAM_ID,
-          provisioningProfiles: { BUNDLE_ID => profile_name },
-          manageAppVersionAndBuildNumber: false,
-          uploadSymbols: true
-        },
-        skip_profile_detection: true
+      run_xcodebuild(
+        ['-exportArchive',
+         '-archivePath', archive,
+         '-exportPath', export_dir,
+         '-exportOptionsPlist', export_options,
+         '-allowProvisioningUpdates',
+         '-authenticationKeyPath', asc_key_file,
+         '-authenticationKeyID', require_env('FORMULUS_IOS_ASC_KEY_ID'),
+         '-authenticationKeyIssuerID', require_env('FORMULUS_IOS_ASC_ISSUER_ID')],
+        'export'
       )
     ensure
-      File.write(PBXPROJ, original_pbxproj)
-      cleanup_signing
+      cleanup_key_file
     end
 
-    ipa = lane_context[SharedValues::IPA_OUTPUT_PATH]
-    dsym = lane_context[SharedValues::DSYM_OUTPUT_PATH]
-    write_github_outputs(version: version, build_number: build, ipa_path: ipa, dsym_path: dsym)
+    exported = Dir[File.join(export_dir, '*.ipa')].first || UI.user_error!("No IPA in #{export_dir}")
+    ipa = File.join(output_dir, "#{name}.ipa")
+    FileUtils.mv(exported, ipa)
+
+    dsym_zip = File.join(output_dir, "#{name}.dSYM.zip")
+    dsyms_dir = File.join(archive, 'dSYMs')
+    sh("cd #{dsyms_dir.shellescape} && zip -qr #{dsym_zip.shellescape} .", log: false) if Dir.exist?(dsyms_dir)
+
+    Dir.mktmpdir do |dir|
+      sh("unzip -q #{ipa.shellescape} -d #{dir.shellescape}", log: false)
+      info = sh("codesign -dvv #{File.join(dir, 'Payload', 'Formulus.app').shellescape} 2>&1", log: false)
+      authority = info[/^Authority=(.*)$/, 1].to_s
+      UI.user_error!("IPA is not signed for distribution (Authority=#{authority})") unless authority.start_with?('Apple Distribution')
+      UI.success("Signed by: #{authority}")
+    end
+
+    write_github_outputs(version: version, build_number: build, ipa_path: ipa, dsym_path: dsym_zip)
     UI.success("Signed IPA: #{ipa}")
     { version: version, build_number: build, ipa: ipa }
   end
 
   desc 'Build a signed IPA and upload it to TestFlight (internal testing only)'
   lane :beta do
-    UI.user_error!('beta needs the App Store Connect API key') unless asc_credentials?
-
     result = build_signed
     changelog = env_value('FORMULUS_IOS_CHANGELOG')
     upload_to_testflight(

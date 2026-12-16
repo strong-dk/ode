@@ -205,7 +205,7 @@ Builds the Formulus iOS app on every relevant change so iOS breakage (CocoaPods 
 1. **`build-formplayer-assets`** (Ubuntu): builds `@ode/tokens` and Formplayer and uploads `formulus/ios/formplayer_dist` as an artifact.
 2. **Shared setup** (composite action, `xcode-27` runner image on macOS 27 arm64, Xcode pinned via `XCODE_VERSION`): pnpm installs, `validate:native-versions`, `generate`, Ruby gems from `formulus/Gemfile.lock` (CocoaPods + fastlane), and `pod install --deployment`, which fails if `Podfile.lock` is out of date. `Pods/` and the CocoaPods download cache are cached, keyed on `Podfile.lock` + `formulus/pnpm-lock.yaml` + Xcode version.
 3. **`build-ios`**: **Release** configuration for the **device SDK** (`generic/platform=iOS`) with code signing disabled, so the Metro release bundle and Hermes dSYM phases run as they do for an archive; then verifies `main.jsbundle`, `formplayer_dist/` and the injection script are inside `Formulus.app`.
-4. **`testflight`** (dispatch only, environment `testflight`): `bundle exec fastlane ios beta` checks the build number against App Store Connect, signs with a temporary keychain, exports an App Store IPA and uploads it to TestFlight. IPA, dSYMs and logs are kept as an artifact for 14 days. Uploads never cancel each other (`formulus-ios-app-store-connect` concurrency group).
+4. **`testflight`** (dispatch only, environment `testflight`): `bundle exec fastlane ios beta` checks the build number against App Store Connect, archives unsigned, exports an App Store IPA signed through **Xcode cloud signing** (`-allowProvisioningUpdates` with the API key; Apple's cloud-managed distribution certificate, no certificates or profiles stored) and uploads it to TestFlight. IPA, dSYMs and logs are kept as an artifact for 14 days. Uploads never cancel each other (`formulus-ios-app-store-connect` concurrency group).
 
 #### Updating Xcode
 
@@ -213,9 +213,7 @@ GitHub ships one runner image per major Xcode (`xcode-27`, …). Pick a version 
 
 #### Secrets Required (environment `testflight`)
 
-- `FORMULUS_IOS_ASC_KEY_ID`, `FORMULUS_IOS_ASC_ISSUER_ID`, `FORMULUS_IOS_ASC_KEY_P8` - App Store Connect API key (App Manager)
-- `FORMULUS_IOS_DIST_CERT_P12_B64`, `FORMULUS_IOS_DIST_CERT_PASSWORD` - Apple Distribution certificate
-- `FORMULUS_IOS_PROFILE_B64` - App Store provisioning profile for `org.opendataensemble.Formulus`
+- `FORMULUS_IOS_ASC_KEY_ID`, `FORMULUS_IOS_ASC_ISSUER_ID`, `FORMULUS_IOS_ASC_KEY_P8` - App Store Connect API key with the **Admin** role (required for cloud-managed signing)
 
 The unsigned build needs no secrets.
 

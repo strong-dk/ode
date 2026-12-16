@@ -204,8 +204,8 @@ jobs:
     runs-on: xcode-27
     needs: build-formplayer-assets
     timeout-minutes: 120
-    # Holds the signing + App Store Connect secrets; restrict its deployment
-    # branches/tags in repository settings.
+    # Holds the App Store Connect API key (Admin role; signing uses Xcode cloud
+    # signing). Restrict its deployment branches/tags in repository settings.
     environment: testflight
     concurrency:
       group: formulus-ios-app-store-connect
@@ -236,9 +236,6 @@ jobs:
           FORMULUS_IOS_ASC_KEY_ID: ${{ secrets.FORMULUS_IOS_ASC_KEY_ID }}
           FORMULUS_IOS_ASC_ISSUER_ID: ${{ secrets.FORMULUS_IOS_ASC_ISSUER_ID }}
           FORMULUS_IOS_ASC_KEY_P8: ${{ secrets.FORMULUS_IOS_ASC_KEY_P8 }}
-          FORMULUS_IOS_DIST_CERT_P12_B64: ${{ secrets.FORMULUS_IOS_DIST_CERT_P12_B64 }}
-          FORMULUS_IOS_DIST_CERT_PASSWORD: ${{ secrets.FORMULUS_IOS_DIST_CERT_PASSWORD }}
-          FORMULUS_IOS_PROFILE_B64: ${{ secrets.FORMULUS_IOS_PROFILE_B64 }}
         run: bundle exec fastlane ios beta
 
       - name: Summary
