@@ -187,6 +187,38 @@ This ensures:
 - Each APK is built against the exact assets produced in the same run
 - Formplayer build outputs do not pollute git history
 
+### Formulus iOS Build
+
+**Workflow File**: `.github/workflows/formulus-ios.yml` (shared setup: `.github/actions/formulus-ios-setup/action.yml`)
+
+#### Purpose
+
+Builds the Formulus iOS app on every relevant change so iOS breakage (CocoaPods drift, pnpm/Metro resolution, Xcode upgrades) is caught on the PR, and uploads signed builds to TestFlight on demand. Release-triggered TestFlight and App Store submission are not wired yet. Setup and runbook: [formulus/ios/IOS_RELEASE.md](../formulus/ios/IOS_RELEASE.md).
+
+#### Triggers
+
+- **Push to `main`/`dev`** and **Pull Requests** touching the same paths as the Android workflow (plus the iOS workflow and setup action): unsigned build
+- **Manual Dispatch**: lane `build` (unsigned), `check` (App Store Connect API key + latest build number, Ubuntu, API key secrets only) or `testflight` (signed upload, optional "What to Test" text)
+
+#### Jobs
+
+1. **`build-formplayer-assets`** (Ubuntu): builds `@ode/tokens` and Formplayer and uploads `formulus/ios/formplayer_dist` as an artifact.
+2. **Shared setup** (composite action, `macos-26`, Xcode pinned via `XCODE_VERSION`): pnpm installs, `validate:native-versions`, `generate`, Ruby gems from `formulus/Gemfile.lock` (CocoaPods + fastlane), and `pod install --deployment`, which fails if `Podfile.lock` is out of date. `Pods/` and the CocoaPods download cache are cached, keyed on `Podfile.lock` + `formulus/pnpm-lock.yaml` + Xcode version.
+3. **`build-ios`**: **Release** configuration for the **device SDK** (`generic/platform=iOS`) with code signing disabled, so the Metro release bundle and Hermes dSYM phases run as they do for an archive; then verifies `main.jsbundle`, `formplayer_dist/` and the injection script are inside `Formulus.app`.
+4. **`testflight`** (dispatch only, environment `testflight`): `bundle exec fastlane ios beta` checks the build number against App Store Connect, signs with a temporary keychain, exports an App Store IPA and uploads it to TestFlight. IPA, dSYMs and logs are kept as an artifact for 14 days. Uploads never cancel each other (`formulus-ios-app-store-connect` concurrency group).
+
+#### Updating Xcode
+
+Pick a version listed in the [macos-26 runner image](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md) that meets App Store Connect's current minimum SDK, then update `XCODE_VERSION`.
+
+#### Secrets Required (environment `testflight`)
+
+- `FORMULUS_IOS_ASC_KEY_ID`, `FORMULUS_IOS_ASC_ISSUER_ID`, `FORMULUS_IOS_ASC_KEY_P8` - App Store Connect API key (App Manager)
+- `FORMULUS_IOS_DIST_CERT_P12_B64`, `FORMULUS_IOS_DIST_CERT_PASSWORD` - Apple Distribution certificate
+- `FORMULUS_IOS_PROFILE_B64` - App Store provisioning profile for `org.opendataensemble.Formulus`
+
+The unsigned build needs no secrets.
+
 ### Documentation Site
 
 **Workflow**: `.github/workflows/docs.yml`

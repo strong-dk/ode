@@ -23,7 +23,7 @@ Before installing, ensure your device meets these requirements:
 | Requirement | Minimum |
 |-------------|---------|
 | **Android Version** | Android 7.0 (API level 24) or higher |
-| **iOS Version** | iOS 15.1 or higher |
+| **iOS Version** | iOS 15.5 or higher |
 | **Storage Space** | 50 MB free space |
 | **Internet Connection** | Required for initial setup and synchronization |
 | **Permissions** | Camera, Storage, Location (for form features) |

@@ -3,7 +3,10 @@
  *
  * This script ensures that:
  * - Android build.gradle versionName matches package.json.version
- * - iOS version fields are kept in sync (if applicable)
+ * - iOS MARKETING_VERSION (CFBundleShortVersionString) matches package.json.version
+ *
+ * Build numbers (Android versionCode / iOS CURRENT_PROJECT_VERSION) are not
+ * touched here; see bumpNativeBuildCode.js.
  *
  * Run this before building native apps to prevent version drift.
  */
@@ -22,6 +25,12 @@ const ANDROID_BUILD_GRADLE_PATH = path.join(
   'android',
   'app',
   'build.gradle',
+);
+const IOS_PROJECT_PATH = path.join(
+  ROOT_DIR,
+  'ios',
+  'Formulus.xcodeproj',
+  'project.pbxproj',
 );
 
 /**
@@ -75,6 +84,44 @@ function updateAndroidVersion(version) {
 }
 
 /**
+ * Updates every MARKETING_VERSION in the Xcode project (Debug + Release)
+ */
+function updateIosVersion(version) {
+  if (!fs.existsSync(IOS_PROJECT_PATH)) {
+    console.warn(
+      `Xcode project not found at ${IOS_PROJECT_PATH}, skipping iOS version update`,
+    );
+    return;
+  }
+
+  const projectContent = fs.readFileSync(IOS_PROJECT_PATH, 'utf-8');
+  const marketingVersionRegex = /MARKETING_VERSION = [^;]+;/g;
+  const oldVersions = [
+    ...new Set(
+      [...projectContent.matchAll(/MARKETING_VERSION = ([^;]+);/g)].map(
+        match => match[1],
+      ),
+    ),
+  ];
+
+  if (oldVersions.length === 0) {
+    throw new Error(`Could not find MARKETING_VERSION in ${IOS_PROJECT_PATH}`);
+  }
+
+  fs.writeFileSync(
+    IOS_PROJECT_PATH,
+    projectContent.replace(
+      marketingVersionRegex,
+      `MARKETING_VERSION = ${version};`,
+    ),
+    'utf-8',
+  );
+  console.log(
+    `✓ Updated iOS MARKETING_VERSION: ${oldVersions.join(', ')} → ${version} in ${path.relative(ROOT_DIR, IOS_PROJECT_PATH)}`,
+  );
+}
+
+/**
  * Main sync function
  */
 function syncNativeVersions() {
@@ -85,10 +132,7 @@ function syncNativeVersions() {
     );
 
     updateAndroidVersion(version);
-
-    // Note: iOS version is typically managed via Xcode project settings
-    // (MARKETING_VERSION and CURRENT_PROJECT_VERSION in project.pbxproj)
-    // For now, we only sync Android. iOS can be added later if needed.
+    updateIosVersion(version);
 
     console.log('✓ Native version sync complete');
   } catch (error) {
