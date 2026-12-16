@@ -203,13 +203,13 @@ Builds the Formulus iOS app on every relevant change so iOS breakage (CocoaPods 
 #### Jobs
 
 1. **`build-formplayer-assets`** (Ubuntu): builds `@ode/tokens` and Formplayer and uploads `formulus/ios/formplayer_dist` as an artifact.
-2. **Shared setup** (composite action, `macos-26`, Xcode pinned via `XCODE_VERSION`): pnpm installs, `validate:native-versions`, `generate`, Ruby gems from `formulus/Gemfile.lock` (CocoaPods + fastlane), and `pod install --deployment`, which fails if `Podfile.lock` is out of date. `Pods/` and the CocoaPods download cache are cached, keyed on `Podfile.lock` + `formulus/pnpm-lock.yaml` + Xcode version.
+2. **Shared setup** (composite action, `xcode-27` runner image on macOS 27 arm64, Xcode pinned via `XCODE_VERSION`): pnpm installs, `validate:native-versions`, `generate`, Ruby gems from `formulus/Gemfile.lock` (CocoaPods + fastlane), and `pod install --deployment`, which fails if `Podfile.lock` is out of date. `Pods/` and the CocoaPods download cache are cached, keyed on `Podfile.lock` + `formulus/pnpm-lock.yaml` + Xcode version.
 3. **`build-ios`**: **Release** configuration for the **device SDK** (`generic/platform=iOS`) with code signing disabled, so the Metro release bundle and Hermes dSYM phases run as they do for an archive; then verifies `main.jsbundle`, `formplayer_dist/` and the injection script are inside `Formulus.app`.
 4. **`testflight`** (dispatch only, environment `testflight`): `bundle exec fastlane ios beta` checks the build number against App Store Connect, signs with a temporary keychain, exports an App Store IPA and uploads it to TestFlight. IPA, dSYMs and logs are kept as an artifact for 14 days. Uploads never cancel each other (`formulus-ios-app-store-connect` concurrency group).
 
 #### Updating Xcode
 
-Pick a version listed in the [macos-26 runner image](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md) that meets App Store Connect's current minimum SDK, then update `XCODE_VERSION`.
+GitHub ships one runner image per major Xcode (`xcode-27`, …). Pick a version listed in the [Xcode 27 image readme](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md) that meets App Store Connect's current minimum SDK and update `XCODE_VERSION`. For a new major Xcode, also change `runs-on` in both macOS jobs to the matching image label.
 
 #### Secrets Required (environment `testflight`)
 
