@@ -89,9 +89,25 @@ runs:
         restore-keys: |
           pods-${{ runner.os }}-xcode${{ inputs.xcode-version }}-
 
-    # --deployment fails if Podfile.lock would change, so drift between Podfile,
-    # node_modules podspecs and the committed lockfile is caught here.
+    # Not `pod install --deployment`: React Native's hermes-engine podspec embeds the
+    # absolute path of hermesc, so its SPEC CHECKSUMS entry differs per machine and
+    # checkout path, and other generated podspecs' checksums depend on the local
+    # CocoaPods/JSON toolchain. Instead, fail only on real drift (pod versions,
+    # dependencies, sources, Podfile checksum) and ignore SPEC CHECKSUMS.
     - name: Install pods
       shell: bash
       working-directory: formulus/ios
-      run: bundle exec pod install --deployment
+      run: |
+        cp Podfile.lock "$RUNNER_TEMP/Podfile.lock.committed"
+        bundle exec pod install
+        ruby -ryaml - "$RUNNER_TEMP/Podfile.lock.committed" Podfile.lock <<'RUBY'
+        committed, installed = ARGV.map { |file| YAML.safe_load_file(file, permitted_classes: [Symbol]).reject { |key, _| key == 'SPEC CHECKSUMS' } }
+        drift = (committed.keys | installed.keys).reject { |key| committed[key] == installed[key] }
+        if drift.empty?
+          puts 'Podfile.lock matches the committed lockfile (SPEC CHECKSUMS ignored).'
+        else
+          puts "::error file=formulus/ios/Podfile.lock::Podfile.lock is out of date (#{drift.join(', ')}). Run `bundle exec pod install` in formulus/ios and commit Podfile.lock."
+          system('diff', '-u', *ARGV)
+          exit 1
+        end
+        RUBY
